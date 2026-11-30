@@ -1,43 +1,38 @@
-"""FastAPI backend for the video-based Leopard Detection System.
-
-Endpoints:
-    GET  /api/health                    server and model status
-    POST /api/videos/inspect            inspect MP4 metadata without a model
-    POST /api/videos/process            start a real YOLO detection job
-    GET  /api/jobs/{job_id}             job status / progress / summary
-    GET  /api/jobs/{job_id}/video       annotated video for browser playback
-    GET  /api/jobs/{job_id}/report      detection JSON report
-
-Start with: python -m uvicorn backend.main:app --reload --port 8000
-"""
+"""FastAPI backend for the WildlifeWatch pretrained wildlife detection system."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-import cv2
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
-from .auth import (LoginInput, RegisterInput, create_user_and_session, current_user, login_user, logout_user, _validate_origin)
-from .config import (ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MODEL_PATH,
-                     OUTPUT_DIR, UPLOAD_DIR)
-from .detection.video_processor import get_video_info, process_video
-
-app = FastAPI(
-    title="Leopard Detection API",
-    description=(
-        "Upload videos and analyze them using a custom YOLO leopard model. "
-        "No model? Use /api/videos/inspect to verify video uploads."
-    ),
-    version="1.0.0",
+from .auth import (
+    LoginInput, RegisterInput, RecoverInput,
+    create_user_and_session, current_user, login_user, logout_user,
+    recover_password, _validate_origin,
+)
+from .config import (
+    ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, OUTPUT_DIR, UPLOAD_DIR,
+    COUNTRY_CODE, DEFAULT_CONFIDENCE, DEFAULT_SAMPLING_INTERVAL_SECONDS,
+)
+from .detection.speciesnet_video_processor import (
+    MODEL_DESCRIPTION, TARGET_SPECIES, run_speciesnet_video,
+    speciesnet_pipeline_available,
 )
 
-# React development servers can call this API when running on localhost.
+app = FastAPI(
+    title="WildlifeWatch Video Detection API",
+    description="Pretrained video analysis restricted to Leopard, Striped Hyena, and Wild Boar.",
+    version="2.1.0",
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -49,8 +44,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# One inference job at a time prevents student laptops from exhausting RAM.
-executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leopard-detection")
+executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wildlife-detection")
 jobs: dict[str, dict] = {}
 jobs_lock = Lock()
 
@@ -60,10 +54,27 @@ def _now() -> str:
 
 
 def _update_job(job_id: str, **updates):
-    """Safely update a job from the background worker thread."""
     with jobs_lock:
-        jobs[job_id].update(updates)
-        jobs[job_id]["updated_at"] = _now()
+        if job_id in jobs:
+            jobs[job_id].update(updates)
+            jobs[job_id]["updated_at"] = _now()
+
+
+def _record_live_alert(job_id: str, detection: dict) -> None:
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if job is None:
+            return
+        alerts = job.setdefault("live_alerts", [])
+        alerts.append({
+            "id": len(alerts) + 1,
+            "species": detection["species"],
+            "video_timestamp": detection["video_timestamp"],
+            "video_seconds": detection["video_seconds"],
+            "detected_at": _now(),
+            "source": "model_prediction",
+        })
+        job["updated_at"] = _now()
 
 
 def _get_job(job_id: str, user_id: int) -> dict:
@@ -71,11 +82,12 @@ def _get_job(job_id: str, user_id: int) -> dict:
         job = jobs.get(job_id)
         if not job or job["owner_id"] != user_id:
             raise HTTPException(status_code=404, detail="Job not found.")
-        return dict(job)
+        snapshot = dict(job)
+        snapshot["live_alerts"] = list(job.get("live_alerts", []))
+    return snapshot
 
 
 async def _save_video(upload: UploadFile, destination: Path) -> None:
-    """Stream an upload to disk with extension and file-size restrictions."""
     original_name = Path(upload.filename or "").name
     suffix = Path(original_name).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -83,7 +95,6 @@ async def _save_video(upload: UploadFile, destination: Path) -> None:
             status_code=400,
             detail="Unsupported file type. Use MP4, MOV, AVI, or MKV.",
         )
-
     received = 0
     try:
         with destination.open("wb") as target:
@@ -105,65 +116,106 @@ async def _save_video(upload: UploadFile, destination: Path) -> None:
 
 
 def _inspect_video_or_400(path: Path) -> dict:
+    import cv2
+    capture = cv2.VideoCapture(str(path))
     try:
-        return get_video_info(path)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not capture.isOpened():
+            raise HTTPException(
+                status_code=400,
+                detail="OpenCV could not open the uploaded video. Try an H.264 MP4.",
+            )
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+        frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if fps <= 0 or width <= 0 or height <= 0:
+            raise HTTPException(status_code=400, detail="Video has invalid FPS or dimensions.")
+        return {
+            "filename": path.name,
+            "width": width,
+            "height": height,
+            "fps": round(fps, 3),
+            "total_frames": frames if frames > 0 else None,
+            "duration_seconds": round(frames / fps, 2) if frames > 0 else None,
+        }
+    finally:
+        capture.release()
 
 
-def _run_detection(job_id: str, input_path: Path, output_path: Path,
-                   report_path: Path, confidence: float, frame_stride: int):
-    """Runs on a worker thread so the frontend can poll job progress."""
+def _run_detection(
+    job_id: str,
+    input_path: Path,
+    output_path: Path,
+    report_path: Path,
+    confidence: float,
+    sampling_interval_seconds: float,
+):
     try:
-        from .detection.detector import LeopardDetector
         _update_job(job_id, status="processing", progress=0)
-        detector = LeopardDetector(MODEL_PATH)
-        result = process_video(
-            input_path, output_path, report_path, detector,
-            confidence=confidence,
-            frame_stride=frame_stride,
+        result = run_speciesnet_video(
+            input_path,
+            output_path,
+            report_path,
+            confidence_threshold=confidence,
+            sampling_interval_seconds=sampling_interval_seconds,
+            country=COUNTRY_CODE,
             progress_callback=lambda pct: _update_job(job_id, progress=pct),
+            alert_callback=lambda detection: _record_live_alert(job_id, detection),
         )
         _update_job(job_id, status="completed", progress=100, result=result)
     except Exception as exc:
-        # Do not misrepresent a failed job as a successful leopard detection.
         output_path.unlink(missing_ok=True)
         report_path.unlink(missing_ok=True)
-        _update_job(job_id, status="failed", error=str(exc))
+        _update_job(job_id, status="failed", progress=0, error=str(exc))
+    finally:
+        # Keep completed output/report; the source upload is no longer needed.
+        input_path.unlink(missing_ok=True)
 
 
 @app.get("/")
 def index():
-    return {"message": "Leopard Detection API", "documentation": "/docs"}
+    return {"message": "WildlifeWatch API", "documentation": "/docs"}
 
 
 @app.get("/api/health")
 def health():
-    """Check API readiness. 'model_available' is NOT an accuracy guarantee."""
+    available = speciesnet_pipeline_available()
     try:
         import torch
         gpu = bool(torch.cuda.is_available())
         torch_cuda = torch.version.cuda
-    except ImportError:
+    except Exception:
         gpu, torch_cuda = False, None
     return {
         "status": "ok",
-        "model_available": MODEL_PATH.is_file(),
+        "pipeline_available": available,
+        "model": MODEL_DESCRIPTION,
+        "target_species": list(TARGET_SPECIES),
         "device": "cuda:0" if gpu else "cpu",
         "torch_cuda_version": torch_cuda,
-        "model_location": "backend/models/best.pt",
+        "inference_backend": "MegaDetector + SpeciesNet",
+        "message": (
+            "Pretrained pipeline ready."
+            if available else
+            "Pretrained pipeline packages are missing. Install backend/requirements.txt "
+            "in the active leopard_env environment."
+        ),
     }
 
 
 @app.post("/api/auth/register", status_code=201)
 def register_account(data: RegisterInput, response: Response, request: Request):
-    """Create an account and sign in using an HttpOnly session cookie."""
     return create_user_and_session(data, response, request)
 
 
 @app.post("/api/auth/login")
 def sign_in(data: LoginInput, response: Response, request: Request):
     return login_user(data, response, request)
+
+
+@app.post("/api/auth/recover")
+def recover_local_account(data: RecoverInput, request: Request):
+    return recover_password(data, request)
 
 
 @app.get("/api/auth/me")
@@ -177,8 +229,11 @@ def sign_out(request: Request, response: Response, user: dict = Depends(current_
 
 
 @app.post("/api/videos/inspect")
-async def inspect_video(request: Request, file: UploadFile = File(...), user: dict = Depends(current_user)):
-    """Inspect uploaded video metadata; works BEFORE model training."""
+async def inspect_video(
+    request: Request,
+    file: UploadFile = File(...),
+    user: dict = Depends(current_user),
+):
     _validate_origin(request)
     original_name = Path(file.filename or "").name
     destination = UPLOAD_DIR / f"inspect_{uuid4().hex}{Path(original_name).suffix.lower()}"
@@ -196,19 +251,19 @@ async def inspect_video(request: Request, file: UploadFile = File(...), user: di
 async def start_video_detection(
     request: Request,
     file: UploadFile = File(...),
-    confidence: float = Form(0.45, ge=0.10, le=0.95),
+    confidence: float = Form(DEFAULT_CONFIDENCE, ge=0.10, le=0.95),
+    # Keep the legacy field so the current frontend does not break.
     frame_stride: int = Form(2, ge=1, le=5),
+    sampling_interval_seconds: float | None = Form(None, ge=0.5, le=30.0),
     user: dict = Depends(current_user),
 ):
-    """Queue a video detection job. Returns a job ID for React polling."""
     _validate_origin(request)
-    if not MODEL_PATH.is_file():
+    if not speciesnet_pipeline_available():
         raise HTTPException(
             status_code=503,
             detail=(
-                "Custom leopard model is not installed. "
-                "Place trained best.pt in backend/models/. "
-                "You can use /api/videos/inspect meanwhile."
+                "Pretrained MegaDetector + SpeciesNet pipeline is not installed. "
+                "Install the packages from backend/requirements.txt in leopard_env."
             ),
         )
 
@@ -221,11 +276,18 @@ async def start_video_detection(
 
     await _save_video(file, input_path)
     try:
-        _inspect_video_or_400(input_path)
+        video_info = _inspect_video_or_400(input_path)
     except Exception:
         input_path.unlink(missing_ok=True)
         raise
 
+    # New clients can send sampling_interval_seconds. Older clients continue
+    # to work; their frame_stride value is interpreted as the sampling interval.
+    sampling_seconds = (
+        float(sampling_interval_seconds)
+        if sampling_interval_seconds is not None
+        else float(frame_stride)
+    )
     with jobs_lock:
         jobs[job_id] = {
             "job_id": job_id,
@@ -236,25 +298,78 @@ async def start_video_detection(
             "created_at": _now(),
             "updated_at": _now(),
             "result": None,
+            "live_alerts": [],
             "error": None,
+            "video_info": video_info,
+            "model": MODEL_DESCRIPTION,
+            "target_species": list(TARGET_SPECIES),
         }
 
     executor.submit(
-        _run_detection, job_id, input_path, output_path,
-        report_path, confidence, frame_stride,
+        _run_detection,
+        job_id,
+        input_path,
+        output_path,
+        report_path,
+        confidence,
+        sampling_seconds,
     )
-    return {"job_id": job_id, "status": "queued", "status_url": f"/api/jobs/{job_id}"}
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "status_url": f"/api/jobs/{job_id}",
+    }
 
 
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str, user: dict = Depends(current_user)):
-    """Poll this endpoint while a video is being processed."""
     job = _get_job(job_id, user["id"])
     job.pop("owner_id", None)
     if job["status"] == "completed":
         job["video_url"] = f"/api/jobs/{job_id}/video"
         job["report_url"] = f"/api/jobs/{job_id}/report"
     return job
+
+
+class VerifiedCountInput(BaseModel):
+    count: int = Field(ge=0, le=10000)
+
+
+@app.post("/api/jobs/{job_id}/verify-animal-count")
+def verify_animal_count(
+    job_id: str,
+    data: VerifiedCountInput,
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    _validate_origin(request)
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if job is None or job["owner_id"] != user["id"]:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if job["status"] != "completed" or job.get("result") is None:
+            raise HTTPException(status_code=409, detail="Analysis is not completed yet.")
+
+        report_path = OUTPUT_DIR / f"{job_id}_report.json"
+        if not report_path.is_file():
+            raise HTTPException(status_code=404, detail="Report not found.")
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report["verified_unique_animals"] = data.count
+        report["verification_method"] = "human_video_review"
+        report["verified_at"] = _now()
+        tmp_path = report_path.with_name(report_path.name + ".tmp")
+        try:
+            tmp_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            tmp_path.replace(report_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        job["result"] = report
+        job["updated_at"] = _now()
+    return {
+        "result": report,
+        "message": "Human-reviewed count saved to JSON report.",
+    }
 
 
 @app.get("/api/jobs/{job_id}/video")
@@ -265,8 +380,12 @@ def annotated_video(job_id: str, user: dict = Depends(current_user)):
     output = OUTPUT_DIR / f"{job_id}_annotated.mp4"
     if not output.is_file():
         raise HTTPException(404, "Output video not found.")
-    return FileResponse(output, media_type="video/mp4", filename=output.name,
-                        content_disposition_type="inline")
+    return FileResponse(
+        output,
+        media_type="video/mp4",
+        filename=output.name,
+        content_disposition_type="inline",
+    )
 
 
 @app.get("/api/jobs/{job_id}/report")

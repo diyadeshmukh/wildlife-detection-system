@@ -1,4 +1,4 @@
-"""Local user accounts for LeopardWatch.
+"""Local user accounts for WildlifeWatch.
 
 Uses SQLite, PBKDF2-HMAC-SHA256 password hashes, and revocable opaque sessions.
 Sessions are held in an HttpOnly cookie. The Vite dev proxy keeps /api on the
@@ -29,7 +29,9 @@ ITERATIONS = 480_000
 # Local-only trusted browser origins; production should use its actual origin.
 TRUSTED_ORIGINS = {
     "http://127.0.0.1:5173", "http://localhost:5173",
+    "http://127.0.0.1:8050", "http://localhost:8050",
     "http://127.0.0.1:8000", "http://localhost:8000",
+    "http://127.0.0.1:8001", "http://localhost:8001"
 }
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
@@ -43,6 +45,13 @@ class RegisterInput(BaseModel):
 class LoginInput(BaseModel):
     email: str
     password: str
+
+
+class RecoverInput(BaseModel):
+    """High-entropy recovery code issued once at registration/reset."""
+    email: str = Field(min_length=5, max_length=254)
+    recovery_code: str = Field(min_length=20, max_length=80)
+    new_password: str = Field(min_length=10, max_length=128)
 
 
 @contextmanager
@@ -77,6 +86,10 @@ def initialize_database():
             expires_at INTEGER NOT NULL
         )""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)")
+        # Non-destructive migration for existing LeopardWatch accounts.
+        user_columns = {row["name"] for row in con.execute("PRAGMA table_info(users)")}
+        if "recovery_hash" not in user_columns:
+            con.execute("ALTER TABLE users ADD COLUMN recovery_hash TEXT")
 
 
 def _hash_password(password: str) -> str:
@@ -130,18 +143,40 @@ def create_user_and_session(data: RegisterInput, response: Response, request: Re
         raise HTTPException(422, "Enter a valid email address.")
     # Hash BEFORE opening the write transaction so it does not hold a DB lock.
     password_hash = _hash_password(data.password)
+    recovery_code = secrets.token_urlsafe(24)  # 192 bits, display only once.
+    recovery_hash = hashlib.sha256(recovery_code.encode("utf-8")).hexdigest()
     with _connection() as con:
         try:
             cursor = con.execute(
-                "INSERT INTO users(name,email,password_hash,created_at) VALUES(?,?,?,?)",
-                (name, email, password_hash, int(time.time())),
+                "INSERT INTO users(name,email,password_hash,recovery_hash,created_at) VALUES(?,?,?,?,?)",
+                (name, email, password_hash, recovery_hash, int(time.time())),
             )
         except sqlite3.IntegrityError:
             raise HTTPException(409, "An account with this email already exists.")
         user_id = cursor.lastrowid
         user = con.execute("SELECT id,name,email FROM users WHERE id=?", (user_id,)).fetchone()
     _set_session(response, user_id)
-    return {"user": _public_user(user)}
+    return {"user": _public_user(user), "recovery_code": recovery_code}
+
+
+def recover_password(data: RecoverInput, request: Request) -> dict:
+    """Offline demo recovery; never expose passwords or email them without SMTP."""
+    _validate_origin(request)
+    email = data.email.strip().lower()
+    candidate_hash = hashlib.sha256(data.recovery_code.strip().encode("utf-8")).hexdigest()
+    new_password_hash = _hash_password(data.new_password)
+    replacement_code = secrets.token_urlsafe(24)
+    replacement_hash = hashlib.sha256(replacement_code.encode("utf-8")).hexdigest()
+    with _connection() as con:
+        user = con.execute("SELECT id,recovery_hash FROM users WHERE email=?", (email,)).fetchone()
+        if not user or not user["recovery_hash"] or not hmac.compare_digest(candidate_hash, user["recovery_hash"]):
+            raise HTTPException(status_code=400, detail="Invalid email or recovery code.")
+        con.execute("UPDATE users SET password_hash=?, recovery_hash=? WHERE id=?",
+                    (new_password_hash, replacement_hash, user["id"]))
+        # Revoke all prior sessions on password reset.
+        con.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
+    return {"message": "Password updated. Sign in with your new password.",
+            "recovery_code": replacement_code}
 
 
 def login_user(data: LoginInput, response: Response, request: Request) -> dict:

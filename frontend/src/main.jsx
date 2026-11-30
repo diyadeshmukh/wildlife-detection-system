@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import AuthGate from './AuthGate.jsx';
 import './styles.css';
 import './auth.css';
+import './landing.css';
 
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>

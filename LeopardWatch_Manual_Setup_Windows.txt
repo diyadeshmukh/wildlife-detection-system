@@ -1,0 +1,120 @@
+LEOPARDWATCH - SIMPLE SETUP ON ANOTHER WINDOWS LAPTOP
+=====================================================
+Tested successfully on Sahil's laptop using Python 3.13.1, Node.js 24.20.0 and npm 11.19.0.
+No Anaconda, Google Colab or separate Student Setup Kit is needed to run the trained model.
+
+GITHUB PROJECT:
+https://github.com/diyadeshmukh/wildlife-detection-system
+
+WHAT TO SHARE:
+- The GitHub repository link (give repository access if it is private).
+- A small leopard MP4 for testing, if available.
+- You DO NOT need to share LeopardWatch_Setup_Kit.zip for this manual setup.
+  The setup ZIP contains optional batch scripts and instructions. We are NOT using those scripts.
+  You can delete the separate setup ZIP from the recipient's laptop if following these steps.
+
+STEP 1 - DOWNLOAD THE PROJECT
+-----------------------------
+1. Open the GitHub link above (sign in if the repo is private).
+2. Click Code > Download ZIP.
+3. Extract the downloaded ZIP.
+4. Open the extracted 'wildlife-detection-system-main' folder.
+5. Confirm these files are present:
+   backend\main.py
+   backend\models\best.pt
+   backend\requirements.txt
+   frontend\package.json
+6. Open the main project folder in VS Code.
+7. In VS Code, open Terminal > New Terminal. The terminal must be in the main project folder
+   (the folder containing BOTH 'backend' and 'frontend').
+
+STEP 2 - CHECK PYTHON, NODE AND NPM (ONE-TIME)
+---------------------------------------------
+Run these in the project-root PowerShell terminal:
+
+python --version
+node --version
+npm --version
+
+On Sahil's laptop, Python 3.13.1 / Node 24.20.0 / npm 11.19.0 worked.
+If any command is not recognized, install that software and reopen the terminal.
+
+STEP 3 - CREATE THE VIRTUAL ENVIRONMENT (ONE-TIME)
+-------------------------------------------------
+Run this in the MAIN project folder:
+
+python -m venv .venv
+
+STEP 4 - INSTALL BACKEND DEPENDENCIES (ONE-TIME)
+-----------------------------------------------
+Stay in the MAIN project folder. Run:
+
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+
+Wait until you see 'Successfully installed ...'. PyTorch and OpenCV can take a while.
+Do not close the terminal while it is installing.
+
+STEP 5 - INSTALL FRONTEND DEPENDENCIES (ONE-TIME)
+------------------------------------------------
+Run:
+
+cd frontend
+npm install
+cd ..
+
+Wait for npm install to finish. You do NOT have to run npm audit fix --force.
+
+STEP 6 - START THE BACKEND (EVERY TIME YOU USE THE APP)
+------------------------------------------------------
+Open a NEW PowerShell terminal in the MAIN project folder and run:
+
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+
+Leave this terminal OPEN. Check in a browser:
+http://127.0.0.1:8000/api/health
+
+You should see 'status': 'ok' and 'model_available': true.
+'device': 'cpu' is fine; video processing may be slower.
+
+STEP 7 - START THE FRONTEND (EVERY TIME YOU USE THE APP)
+-------------------------------------------------------
+Open a SECOND PowerShell terminal in the MAIN project folder and run:
+
+cd frontend
+node .\node_modules\vite\bin\vite.js --host 127.0.0.1 --port 5173
+
+Leave this terminal OPEN. Open the application:
+http://127.0.0.1:5173/
+
+IMPORTANT: Backend and frontend must both stay running in separate terminals.
+
+STEP 8 - FIRST TEST
+-------------------
+1. Open http://127.0.0.1:5173/
+2. Create an account and log in. Accounts are local to that laptop.
+3. Upload a short leopard MP4 (10-20 seconds recommended).
+4. Click 'Inspect video' to check video details.
+5. Click 'Run leopard detection' (try confidence 0.45, frame stride 2).
+6. Wait for processing, then check bounding boxes, timestamps and annotated video/report.
+
+AFTER THE FIRST SETUP
+---------------------
+Next time, SKIP Steps 2-5. Just start the BACKEND (Step 6) and FRONTEND (Step 7).
+To stop them, press Ctrl + C in each terminal.
+
+QUICK TROUBLESHOOTING
+---------------------
+- 'No module named ...': Check you installed with .\.venv\Scripts\python.exe as above.
+- 'vite is not recognized': Use the direct 'node .\node_modules\vite\bin\vite.js ...' command from Step 7.
+- 'model_available': false: Make sure backend\models\best.pt is included; restart backend.
+- Login/registration fails: Make sure backend is running and http://127.0.0.1:8000/docs shows /api/auth/register and /api/auth/login.
+- Port 8000 busy: Close the other app occupying port 8000; these instructions assume backend port 8000.
+- Port 5173 busy: Close the other app occupying port 5173.
+- Video processing seems slow: CPU processing is slower; test a short video first.
+
+REMINDER ABOUT THE SETUP ZIP
+----------------------------
+LeopardWatch_Setup_Kit.zip is OPTIONAL. It was meant to automate setup with Python 3.11.
+Sahil's working installation used the manual commands above with Python 3.13.1.
+For students, sharing the GitHub project plus THIS text file is sufficient if they follow manual setup.
+Do not delete files from the actual GitHub project (especially backend/models/best.pt).
