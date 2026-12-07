@@ -71,3 +71,11 @@ wandb/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local development environment and test artifacts
+.student-test-venv/
+pretrained_test/
+current-environment.txt
+
+# Root-level npm lockfile (frontend has its own lockfile)
+/package-lock.json

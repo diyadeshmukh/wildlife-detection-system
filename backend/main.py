@@ -1,14 +1,19 @@
+
 """FastAPI backend for the WildlifeWatch pretrained wildlife detection system."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
+from typing import Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    Depends, FastAPI, File, Form, HTTPException,
+    Request, Response, UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -22,16 +27,62 @@ from .config import (
     ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, OUTPUT_DIR, UPLOAD_DIR,
     COUNTRY_CODE, DEFAULT_CONFIDENCE, DEFAULT_SAMPLING_INTERVAL_SECONDS,
 )
-from .detection.speciesnet_video_processor import (
-    MODEL_DESCRIPTION, TARGET_SPECIES, run_speciesnet_video,
-    speciesnet_pipeline_available,
+from .detection.camera_processor import run_camera_monitor
+from .detection.incremental_speciesnet_processor import (
+    MODEL_DESCRIPTION,
+    TARGET_SPECIES,
+    run_incremental_speciesnet_video,
+    incremental_pipeline_available,
 )
 
+
+API_TAGS = [
+    {
+        "name": "01. System & Health",
+        "description": "API information, system status, and model availability.",
+    },
+    {
+        "name": "02. Authentication & Accounts",
+        "description": "Registration, login, session management, and account recovery.",
+    },
+    {
+        "name": "03. Video Analysis",
+        "description": "Video upload, metadata inspection, and wildlife detection.",
+    },
+    {
+        "name": "04. Live Camera Monitoring",
+        "description": "Continuous wildlife monitoring through RTSP-enabled CCTV and network cameras.",
+    },
+    {
+        "name": "05. Detection Jobs & Results",
+        "description": "Job tracking, animal-count verification, annotated videos, and reports.",
+    },
+]
+
 app = FastAPI(
-    title="WildlifeWatch Video Detection API",
-    description="Pretrained video analysis restricted to Leopard, Striped Hyena, and Wild Boar.",
+    title="WildlifeWatch API",
+    description="""
+    # WildlifeWatch — Wildlife Detection Platform
+
+    AI-powered wildlife detection using MegaDetector and SpeciesNet.
+
+    **Target species**
+    - Leopard
+    - Wild Boar
+    - Striped Hyena
+
+    **Core capabilities**
+    - Uploaded video analysis
+    - RTSP CCTV monitoring
+    - Wildlife detection alerts
+    - Annotated videos and detection reports
+    """,
     version="2.1.0",
+    openapi_tags=API_TAGS,
+    docs_url="/docs",
+    redoc_url="/redoc",
 )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,6 +98,15 @@ app.add_middleware(
 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wildlife-detection")
 jobs: dict[str, dict] = {}
 jobs_lock = Lock()
+
+# Separate worker and state for continuous camera monitoring.
+camera_executor = ThreadPoolExecutor(
+    max_workers=1,
+    thread_name_prefix="wildlife-camera",
+)
+
+camera_lock = Lock()
+camera_session: dict | None = None
 
 
 def _now() -> str:
@@ -75,6 +135,82 @@ def _record_live_alert(job_id: str, detection: dict) -> None:
             "source": "model_prediction",
         })
         job["updated_at"] = _now()
+
+
+class CameraStartInput(BaseModel):
+    rtsp_url: str = Field(min_length=1, max_length=2048)
+    confidence: float = Field(default=0.45, ge=0.10, le=0.95)
+    sampling_interval_seconds: float = Field(default=2.0, ge=0.5, le=30.0)
+
+
+def _record_camera_alert(session_id: str, detection: dict) -> None:
+    global camera_session
+
+    with camera_lock:
+        session = camera_session
+
+        if not session or session["session_id"] != session_id:
+            return
+
+        alerts = session.setdefault("alerts", [])
+
+        alerts.append({
+            "id": len(alerts) + 1,
+            "species": detection["species"],
+            "video_timestamp": detection.get("video_timestamp"),
+            "video_seconds": None,
+            "detected_at": _now(),
+            "source": "live_camera",
+            "species_confidence": detection.get("species_confidence"),
+            "detection_confidence": detection.get("detection_confidence"),
+        })
+
+        session["updated_at"] = _now()
+
+
+def _update_camera_status(session_id: str, updates: dict) -> None:
+    global camera_session
+
+    with camera_lock:
+        if camera_session and camera_session["session_id"] == session_id:
+            camera_session.update(updates)
+            camera_session["updated_at"] = _now()
+
+
+def _run_camera_session(
+    session_id: str,
+    source: int | str,
+    stop_event: Event,
+    confidence: float,
+    sampling_interval_seconds: float,
+):
+    try:
+        run_camera_monitor(
+            source=source,
+            stop_event=stop_event,
+            alert_callback=lambda detection: _record_camera_alert(
+                session_id, detection
+            ),
+            status_callback=lambda status: _update_camera_status(
+                session_id, status
+            ),
+            confidence_threshold=confidence,
+            species_confidence_threshold=confidence,
+            sampling_interval_seconds=sampling_interval_seconds,
+            country=COUNTRY_CODE,
+        )
+
+        _update_camera_status(session_id, {
+            "state": "stopped",
+            "message": "Camera monitoring stopped.",
+        })
+
+    except Exception as exc:
+        _update_camera_status(session_id, {
+            "state": "error",
+            "message": str(exc),
+        })
+
 
 
 def _get_job(job_id: str, user_id: int) -> dict:
@@ -152,11 +288,12 @@ def _run_detection(
 ):
     try:
         _update_job(job_id, status="processing", progress=0)
-        result = run_speciesnet_video(
+        result = run_incremental_speciesnet_video(
             input_path,
             output_path,
             report_path,
             confidence_threshold=confidence,
+            species_confidence_threshold=confidence,
             sampling_interval_seconds=sampling_interval_seconds,
             country=COUNTRY_CODE,
             progress_callback=lambda pct: _update_job(job_id, progress=pct),
@@ -172,14 +309,14 @@ def _run_detection(
         input_path.unlink(missing_ok=True)
 
 
-@app.get("/")
+@app.get("/", tags=["01. System & Health"], summary="API Information")
 def index():
     return {"message": "WildlifeWatch API", "documentation": "/docs"}
 
 
-@app.get("/api/health")
+@app.get("/api/health", tags=["01. System & Health"], summary="System and Model Health")
 def health():
-    available = speciesnet_pipeline_available()
+    available = incremental_pipeline_available()
     try:
         import torch
         gpu = bool(torch.cuda.is_available())
@@ -203,32 +340,32 @@ def health():
     }
 
 
-@app.post("/api/auth/register", status_code=201)
+@app.post("/api/auth/register", status_code=201, tags=["02. Authentication & Accounts"], summary="Register Account")
 def register_account(data: RegisterInput, response: Response, request: Request):
     return create_user_and_session(data, response, request)
 
 
-@app.post("/api/auth/login")
+@app.post("/api/auth/login", tags=["02. Authentication & Accounts"], summary="User Login")
 def sign_in(data: LoginInput, response: Response, request: Request):
     return login_user(data, response, request)
 
 
-@app.post("/api/auth/recover")
+@app.post("/api/auth/recover", tags=["02. Authentication & Accounts"], summary="Recover Account")
 def recover_local_account(data: RecoverInput, request: Request):
     return recover_password(data, request)
 
 
-@app.get("/api/auth/me")
+@app.get("/api/auth/me", tags=["02. Authentication & Accounts"], summary="Get Current User")
 def signed_in_user(user: dict = Depends(current_user)):
     return {"user": user}
 
 
-@app.post("/api/auth/logout")
+@app.post("/api/auth/logout", tags=["02. Authentication & Accounts"], summary="User Logout")
 def sign_out(request: Request, response: Response, user: dict = Depends(current_user)):
     return logout_user(request, response, user)
 
 
-@app.post("/api/videos/inspect")
+@app.post("/api/videos/inspect", tags=["03. Video Analysis"], summary="Inspect Uploaded Video")
 async def inspect_video(
     request: Request,
     file: UploadFile = File(...),
@@ -247,7 +384,7 @@ async def inspect_video(
         destination.unlink(missing_ok=True)
 
 
-@app.post("/api/videos/process", status_code=202)
+@app.post("/api/videos/process", status_code=202, tags=["03. Video Analysis"], summary="Start Video Detection")
 async def start_video_detection(
     request: Request,
     file: UploadFile = File(...),
@@ -258,7 +395,7 @@ async def start_video_detection(
     user: dict = Depends(current_user),
 ):
     _validate_origin(request)
-    if not speciesnet_pipeline_available():
+    if not incremental_pipeline_available():
         raise HTTPException(
             status_code=503,
             detail=(
@@ -321,7 +458,126 @@ async def start_video_detection(
     }
 
 
-@app.get("/api/jobs/{job_id}")
+@app.post("/api/camera/start", status_code=202, tags=["04. Live Camera Monitoring"], summary="Start Live Camera Monitoring")
+def start_camera_monitoring(
+    data: CameraStartInput,
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    global camera_session
+
+    _validate_origin(request)
+
+    if not incremental_pipeline_available():
+        raise HTTPException(
+            status_code=503,
+            detail="MegaDetector + SpeciesNet pipeline is unavailable.",
+        )
+
+    url = data.rtsp_url.strip()
+    if not url.startswith(("rtsp://", "rtsps://")):
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a valid RTSP or RTSPS CCTV stream URL.",
+        )
+    source = url
+
+    with camera_lock:
+        if camera_session and camera_session["state"] not in (
+            "stopped", "error"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A camera monitoring session is already active.",
+            )
+
+        session_id = uuid4().hex
+        stop_event = Event()
+
+        camera_session = {
+            "session_id": session_id,
+            "owner_id": user["id"],
+            "state": "starting",
+            "source_type": "rtsp",
+            "message": "Camera session starting.",
+            "alerts": [],
+            "created_at": _now(),
+            "updated_at": _now(),
+            "stop_event": stop_event,
+        }
+
+        camera_executor.submit(
+            _run_camera_session,
+            session_id,
+            source,
+            stop_event,
+            data.confidence,
+            data.sampling_interval_seconds,
+        )
+
+    return {
+        "session_id": session_id,
+        "state": "starting",
+        "message": "Camera monitoring is starting.",
+    }
+
+
+@app.get("/api/camera/status", tags=["04. Live Camera Monitoring"], summary="Get Camera Monitoring Status")
+def camera_status(
+    after_id: int = 0,
+    user: dict = Depends(current_user),
+):
+    with camera_lock:
+        session = camera_session
+
+        if not session or session["owner_id"] != user["id"]:
+            return {
+                "state": "stopped",
+                "alerts": [],
+                "message": "No camera session is active.",
+            }
+
+        return {
+            "session_id": session["session_id"],
+            "state": session["state"],
+            "message": session.get("message"),
+            "source_type": session["source_type"],
+            "updated_at": session["updated_at"],
+            "alerts": [
+                alert for alert in session["alerts"]
+                if alert["id"] > after_id
+            ],
+        }
+
+
+@app.post("/api/camera/stop", tags=["04. Live Camera Monitoring"], summary="Stop Live Camera Monitoring")
+def stop_camera_monitoring(
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    _validate_origin(request)
+
+    with camera_lock:
+        session = camera_session
+
+        if not session or session["owner_id"] != user["id"]:
+            raise HTTPException(
+                status_code=404,
+                detail="Camera session not found.",
+            )
+
+        session["stop_event"].set()
+        session["state"] = "stopping"
+        session["message"] = "Stopping camera monitoring."
+        session["updated_at"] = _now()
+
+    return {
+        "state": "stopping",
+        "message": "Camera stop requested.",
+    }
+
+
+@app.get("/api/jobs/{job_id}", tags=["05. Detection Jobs & Results"], summary="Get Detection Job Status")
 def job_status(job_id: str, user: dict = Depends(current_user)):
     job = _get_job(job_id, user["id"])
     job.pop("owner_id", None)
@@ -335,7 +591,7 @@ class VerifiedCountInput(BaseModel):
     count: int = Field(ge=0, le=10000)
 
 
-@app.post("/api/jobs/{job_id}/verify-animal-count")
+@app.post("/api/jobs/{job_id}/verify-animal-count", tags=["05. Detection Jobs & Results"], summary="Verify Animal Count")
 def verify_animal_count(
     job_id: str,
     data: VerifiedCountInput,
@@ -372,7 +628,7 @@ def verify_animal_count(
     }
 
 
-@app.get("/api/jobs/{job_id}/video")
+@app.get("/api/jobs/{job_id}/video", tags=["05. Detection Jobs & Results"], summary="Get Annotated Video")
 def annotated_video(job_id: str, user: dict = Depends(current_user)):
     job = _get_job(job_id, user["id"])
     if job["status"] != "completed":
@@ -388,7 +644,7 @@ def annotated_video(job_id: str, user: dict = Depends(current_user)):
     )
 
 
-@app.get("/api/jobs/{job_id}/report")
+@app.get("/api/jobs/{job_id}/report", tags=["05. Detection Jobs & Results"], summary="Get Detection Report")
 def json_report(job_id: str, user: dict = Depends(current_user)):
     job = _get_job(job_id, user["id"])
     if job["status"] != "completed":

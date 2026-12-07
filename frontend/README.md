@@ -25,7 +25,7 @@ npm install
 npm run dev
 ```
 
-Open **http://127.0.0.1:5173**. Install Node.js LTS if `npm` is not recognized. You can also run `start_frontend.bat` from the project root after Node.js installation.
+Open **http://127.0.0.1:5173**. Install Node.js LTS if `npm` is not recognized. You can also run `start.bat` from the project root after Node.js installation.
 
 ## API & configuration
 

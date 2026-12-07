@@ -9,7 +9,7 @@ import {
   FileVideo, Film, FolderOpen, Gauge, HardDrive, HelpCircle, Info,
   Layers3, Leaf, Menu, MonitorPlay, Pause, Play, Radar,
   RefreshCw, ScanSearch, Settings2, ShieldCheck, SlidersHorizontal,
-  Sparkles, Video, Volume2, VolumeX, X,
+  Sparkles, Video, Volume2, VolumeX, X, Sun, Moon, Bell,
 } from 'lucide-react';
 
 const API_BASE = '';
@@ -80,8 +80,10 @@ function App({ user, onLogout }) {
   const [confidence, setConfidence] = useState(0.45);
   const [samplingInterval, setSamplingInterval] = useState(2);
   const [showSettings, setShowSettings] = useState(true);
-  const [mobileNav, setMobileNav] = useState(false);
+  const [activePage, setActivePage] = useState('overview');
+  const [theme, setTheme] = useState(() => { try { return localStorage.getItem('wildlifewatch-theme') || 'light'; } catch { return 'light'; } });
   const [pendingSeek, setPendingSeek] = useState(null);
+  const reportVideoRef = useRef(null);
 
   // UPDATED: Renamed from reviewedLeopardCount to reviewedAnimalCount
   const [reviewedAnimalCount, setReviewedAnimalCount] = useState('');
@@ -91,8 +93,18 @@ function App({ user, onLogout }) {
   const [wildlifeWarning, setWildlifeWarning] = useState(null);
   const alertAudioRef = useRef(null);
   const seenLiveAlertsRef = useRef(new Set());
+  const [rtspUrl, setRtspUrl] = useState('');
+  const [cameraStatus, setCameraStatus] = useState({ state: 'stopped', message: 'Camera monitoring is stopped.', alerts: [] });
+  const [cameraError, setCameraError] = useState('');
+  const [cameraBusy, setCameraBusy] = useState(false);
+  const seenCameraAlertsRef = useRef(new Set());
   const fileInputRef = useRef(null);
   const videoRef = useRef(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.wwTheme = theme;
+    try { localStorage.setItem('wildlifewatch-theme', theme); } catch {}
+  }, [theme]);
 
   const armAlertSound = useCallback(async () => {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -134,6 +146,14 @@ function App({ user, onLogout }) {
   useEffect(() => { refreshHealth(); const timer = setInterval(refreshHealth, 12000); return () => clearInterval(timer); }, [refreshHealth]);
 
   useEffect(() => {
+    if (activePage !== 'reports' || pendingSeek == null || !reportVideoRef.current) return;
+    const player = reportVideoRef.current;
+    player.currentTime = pendingSeek;
+    player.play().catch(() => {});
+    setPendingSeek(null);
+  }, [activePage, pendingSeek, mode]);
+
+  useEffect(() => {
     if (!selectedFile) { setOriginalUrl(''); return; }
     const url = URL.createObjectURL(selectedFile);
     setOriginalUrl(url);
@@ -151,7 +171,8 @@ function App({ user, onLogout }) {
         if (latest.status === 'failed') setError(latest.error || 'Video analysis failed.');
         if (latest.status === 'completed') {
           setMode('annotated');
-          setMessage('Analysis completed. Annotated video and detection report are ready.');
+          setActivePage('reports');
+          setMessage('Analysis completed. Your video and detection report are ready.');
         }
       } catch (err) { if (!cancelled) setError(`Could not retrieve analysis status: ${err.message}`); }
     };
@@ -159,6 +180,44 @@ function App({ user, onLogout }) {
     const timer = setInterval(poll, 1600);
     return () => { cancelled = true; clearInterval(timer); };
   }, [job?.job_id, job?.status]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer;
+    const activeStates = ['starting', 'loading_models', 'connecting', 'monitoring', 'stopping'];
+    const pollCamera = async () => {
+      try {
+        const latest = await apiRequest('/api/camera/status');
+        if (cancelled) return;
+        setCameraStatus(latest);
+        setCameraError(latest.state === 'error' ? (latest.message || 'Camera monitoring failed.') : '');
+        for (const alert of (latest.alerts || [])) {
+          const key = `camera:${latest.session_id}:${alert.id}`;
+          if (seenCameraAlertsRef.current.has(key)) continue;
+          seenCameraAlertsRef.current.add(key);
+          setWildlifeWarning({
+            species: alert.species || 'Wild animal',
+            timestamp: alert.video_timestamp || 'Live camera',
+            receivedAt: alert.detected_at || null,
+            duringAnalysis: true,
+            jobId: latest.session_id,
+            source: 'live_camera',
+          });
+          if (soundEnabled) void playAlertSound();
+        }
+        if (activeStates.includes(latest.state)) {
+          timer = setTimeout(pollCamera, 1800);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setCameraError(err.message);
+          timer = setTimeout(pollCamera, 4000);
+        }
+      }
+    };
+    pollCamera();
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [soundEnabled, playAlertSound, cameraStatus.state]);
 
   useEffect(() => {
     if (!job?.job_id) return;
@@ -237,6 +296,45 @@ function App({ user, onLogout }) {
     finally { setIsSubmitting(false); }
   }
 
+  async function startCameraMonitoring() {
+    if (!health?.pipeline_available || cameraBusy) return;
+    if (soundEnabled) void armAlertSound();
+    setCameraBusy(true);
+    setCameraError('');
+    try {
+      const payload = {
+        rtsp_url: rtspUrl.trim(),
+        confidence,
+        sampling_interval_seconds: samplingInterval,
+      };
+      const started = await apiRequest('/api/camera/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      setCameraStatus({ ...started, alerts: [] });
+      setMessage('Live camera monitoring is starting.');
+    } catch (err) {
+      setCameraError(err.message);
+    } finally {
+      setCameraBusy(false);
+    }
+  }
+
+  async function stopCameraMonitoring() {
+    if (cameraBusy) return;
+    setCameraBusy(true);
+    setCameraError('');
+    try {
+      const stopped = await apiRequest('/api/camera/stop', { method: 'POST' });
+      setCameraStatus(previous => ({ ...previous, ...stopped }));
+    } catch (err) {
+      setCameraError(err.message);
+    } finally {
+      setCameraBusy(false);
+    }
+  }
+
   async function saveReviewedCount() {
     if (!finished || !job?.job_id) return;
     const countText = reviewedAnimalCount.trim();
@@ -263,55 +361,38 @@ function App({ user, onLogout }) {
   function goToEvent(event) {
     if (!outputUrl) return;
     setPendingSeek(event.start_seconds); setMode('annotated');
-    if (mode === 'annotated' && videoRef.current) {
-      videoRef.current.currentTime = event.start_seconds;
-      videoRef.current.play().catch(() => {}); setPendingSeek(null);
-    }
-    document.getElementById('workspace')?.scrollIntoView({ behavior: 'smooth' });
+    setActivePage('reports');
   }
 
-  return <div className="app-shell">
-    <aside className={`sidebar ${mobileNav ? 'sidebar-visible' : ''}`}>
-      <div className="brand">
-        <span className="brand-emblem"><ScanSearch size={25} strokeWidth={1.8}/></span>
-        <div><strong>Wildlife<span>Watch</span></strong><small>WILDLIFE INTELLIGENCE</small></div>
-        <button className="mobile-close" aria-label="Close navigation" onClick={() => setMobileNav(false)}><X size={19}/></button>
+  const navItems = [
+    ['overview', 'Overview', Layers3],
+    ['video', 'Video Analyzer', MonitorPlay],
+    ['live', 'Live Monitoring', Video],
+    ['gallery', 'Detection Gallery', Radar],
+    ['reports', 'Reports', Activity],
+    ['settings', 'Settings', Settings2],
+  ];
+
+  return <div className="app-shell ww-dashboard" data-page={activePage} data-theme={theme}>
+    <header className="ww-app-header">
+      <a className="ww-app-brand" href="#overview" onClick={() => setActivePage('overview')}>
+        <span className="ww-app-mark"><ScanSearch size={22}/></span>
+        <span>Wildlife<strong>Watch</strong><small>WILDLIFE INTELLIGENCE</small></span>
+      </a>
+      <nav className="ww-top-nav" aria-label="Dashboard navigation">
+        {navItems.map(([id, label, Icon]) => <button key={id} type="button" className={activePage === id ? 'active' : ''} onClick={() => setActivePage(id)}><Icon size={16}/><span>{label}</span></button>)}
+      </nav>
+      <div className="ww-header-actions">
+        <span className="ww-api-state"><StatusDot active={!!health && !healthError}/>{health ? 'Online' : 'Offline'}</span>
+        <button type="button" className="ww-theme-toggle" title={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} onClick={() => setTheme(value => value === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Moon size={18}/> : <Sun size={18}/>}</button>
+        <span className="ww-user-name">{user?.name || 'User'}</span>
+        <button type="button" className="lw-logout-button" onClick={onLogout}>Log out</button>
       </div>
-
-      <div className="sidebar-content">
-        <p className="sidebar-label">WORKSPACE</p>
-        <nav aria-label="Primary navigation">
-          <a href="#overview" className="nav-link selected" onClick={() => setMobileNav(false)}><Layers3 size={18}/> Overview</a>
-          <a href="#workspace" className="nav-link" onClick={() => setMobileNav(false)}><MonitorPlay size={18}/> Video analyzer</a>
-          <a href="#results" className="nav-link" onClick={() => setMobileNav(false)}><Activity size={18}/> Detection report</a>
-        </nav>
-
-        <p className="sidebar-label system-label">SYSTEM</p>
-        <div className="system-tile">
-          <span className="sys-title"><StatusDot active={!!health && !healthError}/> API CONNECTION</span>
-          <strong>{health ? 'Backend online' : 'Backend offline'}</strong>
-          <small>{health ? `Device: ${health.device.toUpperCase()}` : 'Start FastAPI on port 8000'}</small>
-        </div>
-
-      </div>
-
-      <div className="sidebar-bottom">
-        <div className="project-pill"><Leaf size={18}/><div><span>PRETRAINED PIPELINE</span><strong>3 Target Species</strong></div></div>
-        <p>Research & academic prototype<br/>CCTV integration planned later.</p>
-      </div>
-    </aside>
-
+    </header>
     <main className="main-content" id="overview">
-      <header className="topbar">
-        <div className="topbar-left">
-          <button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={22}/></button>
-          <span className="breadcrumb">Workspace</span><span className="breadcrumb-sep">/</span><span className="breadcrumb active">Overview</span>
-        </div>
-        <div className="topbar-right">
-          <span className="build-tag"><span className="build-dot"/> PHASE 02 · MULTI-CLASS</span>
-          <div className="lw-user-account"><span className="lw-user-avatar" aria-hidden="true">{user?.name?.charAt(0)?.toUpperCase() || "U"}</span><span>{user?.name}</span><button type="button" className="lw-logout-button" onClick={onLogout}>Log out</button></div>
-          <button onClick={refreshHealth} className="icon-button" title="Refresh backend status" aria-label="Refresh backend status"><RefreshCw size={17}/></button>
-        </div>
+      <header className="topbar ww-page-toolbar">
+        <div className="topbar-left"><span className="breadcrumb">Workspace</span><span className="breadcrumb-sep">/</span><span className="breadcrumb active">{navItems.find(item => item[0] === activePage)?.[1] || 'Overview'}</span></div>
+        <div className="topbar-right"><span className="build-tag"><span className="build-dot"/> THREE TARGET SPECIES</span><button onClick={refreshHealth} className="icon-button" title="Refresh backend status" aria-label="Refresh backend status"><RefreshCw size={17}/></button></div>
       </header>
 
       <div className="content-inner">
@@ -330,10 +411,10 @@ function App({ user, onLogout }) {
             <div className="hero-kicker"><Radar size={15}/> COMPUTER VISION · MEGADETECTOR + SPECIESNET</div>
             <h2>Every frame tells<br/>a wildlife story.</h2>
             <p>Review model-reported wildlife sightings, timestamps, and annotated footage for three target species.</p>
-            <a href="#workspace" className="hero-link">Start analysis <ArrowRight size={17}/></a>
+            <button type="button" className="hero-link" onClick={() => setActivePage('video')}>Start analysis <ArrowRight size={17}/></button>
           </div>
           <div className="hero-orbit" aria-hidden="true"><div className="orbit outer"/><div className="orbit middle"/><div className="orbit inner"/><div className="orbit-center"><ScanSearch size={74} strokeWidth={1}/></div><div className="orbit-point one"/><div className="orbit-point two"/><div className="orbit-point three"/></div>
-          <div className="hero-footnote"><span className="tiny-line"/> VIDEO INPUT ONLY <span className="tiny-line"/></div>
+          <div className="hero-footnote"><span className="tiny-line"/> VIDEO + LIVE CAMERA MONITORING <span className="tiny-line"/></div>
         </section>
 
         {!health && <div className="notice error-notice" role="alert"><CircleAlert size={19}/><div><strong>Backend connection unavailable</strong><span>{healthError || 'Checking API connection…'} Keep the FastAPI terminal running while you use this page.</span></div><button type="button" onClick={refreshHealth} className="notice-button">Retry</button></div>}
@@ -380,6 +461,28 @@ function App({ user, onLogout }) {
           </div>
 
           <div className="right-stack">
+            <div className="card camera-card" id="camera-monitoring">
+              <PanelTitle eyebrow="02 / LIVE SURVEILLANCE" title="Camera monitoring" action={<span className={`camera-state-chip ${cameraStatus.state === 'monitoring' ? 'is-live' : ''}`}><StatusDot active={cameraStatus.state === 'monitoring'} warn={cameraStatus.state === 'error'}/>{cameraStatus.state === 'monitoring' ? 'LIVE' : (cameraStatus.state || 'stopped').replaceAll('_', ' ')}</span>}/>
+              <p className="camera-description">Connect an RTSP-enabled CCTV or network camera to monitor wildlife continuously.</p>
+              <div className="camera-field">
+                <label htmlFor="rtsp-url">RTSP CCTV stream URL</label>
+                <input id="rtsp-url" type="password" autoComplete="off" placeholder="rtsp://camera-address:554/stream" value={rtspUrl} onChange={event => setRtspUrl(event.target.value)} disabled={['starting','loading_models','connecting','monitoring','stopping'].includes(cameraStatus.state)}/>
+                <small>Enter the RTSP/RTSPS address supplied by your CCTV or NVR. Credentials are sent to the backend and are not displayed in the status panel.</small>
+              </div>
+              <div className="camera-actions">
+                <button type="button" className="primary-button" onClick={startCameraMonitoring} disabled={!health?.pipeline_available || cameraBusy || ['starting','loading_models','connecting','monitoring','stopping'].includes(cameraStatus.state) || !rtspUrl.trim()}>
+                  <Video size={17}/>{cameraBusy ? 'Please wait…' : 'Start monitoring'}<ArrowRight size={16}/>
+                </button>
+                <button type="button" className="secondary-button" onClick={stopCameraMonitoring} disabled={cameraBusy || !['starting','loading_models','connecting','monitoring','stopping'].includes(cameraStatus.state)}><Pause size={16}/> Stop</button>
+              </div>
+              <div className="camera-status-line" role="status"><StatusDot active={cameraStatus.state === 'monitoring'} warn={cameraStatus.state === 'error'}/><span>{cameraStatus.message || 'Camera monitoring is stopped.'}</span></div>
+              {cameraError && <p className="inline-message error-message" role="alert"><CircleAlert size={16}/>{cameraError}</p>}
+              {(cameraStatus.alerts || []).length > 0 && <div className="camera-alert-list">
+                <strong><BellRing size={15}/> Recent live alerts</strong>
+                {(cameraStatus.alerts || []).slice(-4).reverse().map(alert => <div className="camera-alert-item" key={alert.id}><span>{alert.species}</span><time>{alert.video_timestamp || 'Live'}</time></div>)}
+                <small>Model predictions only · Review the camera footage to confirm sightings.</small>
+              </div>}
+            </div>
             <div className="card settings-card"><button className="settings-heading" onClick={()=>setShowSettings(v=>!v)} aria-expanded={showSettings}><div><p className="eyebrow muted">03 / CONFIGURATION</p><h2>Analysis settings</h2></div><ChevronDown size={19} className={showSettings?'':'collapsed'}/></button>
               {showSettings && <div className="settings-body"><div className="setting-row"><div><strong><Gauge size={16}/> Confidence threshold</strong><small>Minimum confidence required to show a box</small></div><span className="setting-value">{Math.round(confidence*100)}%</span></div><input className="range-input" type="range" min="0.10" max="0.95" step="0.05" value={confidence} onChange={e=>setConfidence(Number(e.target.value))} aria-label="Confidence threshold"/><div className="range-labels"><span>10% · More sensitive</span><span>95% · More selective</span></div><div className="setting-separator"/><div className="setting-row"><div><strong><Settings2 size={16}/> Sampling interval</strong><small>Time between analyzed video samples</small></div><span className="setting-value">{samplingInterval}s</span></div><div className="stride-options">{[1,2,3,4,5].map(n=><button key={n} className={samplingInterval===n?'chosen':''} onClick={()=>setSamplingInterval(n)} title={`Sample every ${n} second${n === 1 ? "" : "s"}`}>{n}</button>)}</div><div className="setting-help"><HelpCircle size={15}/><span>A shorter interval samples more frequently and may take longer. A longer interval is faster but may miss brief appearances.</span></div>
                 <div className="setting-separator"/>
@@ -401,6 +504,27 @@ function App({ user, onLogout }) {
         </section>
 
         <section id="results" className="results-section">
+          <div className="report-media-layout">
+            <div className="card report-media-card">
+              <PanelTitle eyebrow="ANALYSIS MEDIA" title={selectedFile?.name || 'Uploaded video'} action={<span className="mini-tag"><Film size={14}/> {finished ? 'Analysis complete' : 'Video preview'}</span>}/>
+              <div className="report-video-frame">
+                {(mode === 'annotated' && outputUrl) || originalUrl ? (
+                  <video key={mode === 'annotated' && outputUrl ? outputUrl : originalUrl} ref={reportVideoRef} controls playsInline preload="metadata" src={mode === 'annotated' && outputUrl ? outputUrl : originalUrl} onLoadedMetadata={() => { if (pendingSeek != null && reportVideoRef.current) { reportVideoRef.current.currentTime = pendingSeek; setPendingSeek(null); } }}/>
+                ) : <div className="report-video-empty"><FileVideo size={30}/><strong>No uploaded video available</strong><span>Upload and analyze a video to see it here.</span></div>}
+              </div>
+              <div className="report-media-footer">
+                <div className="preview-switch" role="group" aria-label="Report video version"><button className={mode==='original'?'current':''} onClick={()=>setMode('original')} disabled={!selectedFile}><Film size={15}/> Original</button><button className={mode==='annotated'?'current':''} onClick={()=>setMode('annotated')} disabled={!outputUrl}><ScanSearch size={15}/> Annotated {outputUrl && <Check size={14}/>}</button></div>
+                {selectedFile && <span>{formatBytes(selectedFile.size)} · {selectedFile.name}</span>}
+              </div>
+            </div>
+            <div className="card report-summary-card">
+              <PanelTitle eyebrow="REPORT SUMMARY" title="Wildlife analysis" action={finished ? <span className="result-ready"><CheckCircle2 size={14}/> Ready</span> : null}/>
+              <p className="report-summary-copy">{finished ? 'The model analysis has completed. Review the annotated footage and model-reported wildlife events below.' : 'Your uploaded footage and analysis summary will appear here after processing.'}</p>
+              <div className="report-summary-status"><StatusDot active={!!finished} warn={!!running}/><strong>{finished ? 'Analysis completed' : running ? 'Analysis in progress' : selectedFile ? 'Video selected' : 'Waiting for video'}</strong></div>
+              {running && <div className="progress-wrap"><div className="progress-top"><span><Activity size={15}/> Analyzing video</span><strong>{job.progress ?? 0}%</strong></div><div className="progress-track"><span style={{width:`${Math.min(100, Math.max(0, job.progress || 0))}%`}}/></div></div>}
+              {finished && <div className="report-summary-actions"><button type="button" onClick={()=>handleDownload(job.video_url, 'wildlife_annotated.mp4')}><ArrowDownToLine size={15}/> Annotated video</button><button type="button" onClick={()=>handleDownload(job.report_url, 'wildlife_detection_report.json')}><FileJson size={15}/> JSON report</button></div>}
+            </div>
+          </div>
           <div className="section-head"><div><p className="eyebrow">04 / INSIGHTS</p><h2>Wildlife analysis overview</h2><p>Video metadata and model-reported detections. The analysis reports target-species detections from sampled video frames.</p></div>{finished && <span className="result-ready"><CheckCircle2 size={15}/> Analysis complete</span>}</div>
           <div className="stats-grid">
             <MetricCard icon={Clock3} title="Video duration" value={formatDuration(result?.duration_seconds ?? inspection?.duration_seconds)} detail="Recorded footage length" shade="sage"/>
@@ -507,7 +631,7 @@ function App({ user, onLogout }) {
           <div className="wildlife-alert-copy"><strong>Possible {wildlifeWarning.species.toLowerCase()} detected!</strong>
             <span>Video timestamp: <b>{wildlifeWarning.timestamp}</b></span>
             {wildlifeWarning.receivedAt && <span>Alert time: {new Date(wildlifeWarning.receivedAt).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'})}</span>}
-            <small>{wildlifeWarning.duringAnalysis ? 'Detected during video analysis' : 'Detected in completed analysis'} · Model prediction; review footage to confirm.</small>
+            <small>{wildlifeWarning.source === 'live_camera' ? 'Detected by live camera monitoring' : wildlifeWarning.duringAnalysis ? 'Detected during video analysis' : 'Detected in completed analysis'} · Model prediction; review footage to confirm.</small>
           </div>
           <button type="button" className="wildlife-alert-dismiss" aria-label="Dismiss wildlife alert" onClick={() => setWildlifeWarning(null)}><X size={18}/></button>
         </div>}
